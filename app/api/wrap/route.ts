@@ -10,7 +10,7 @@ async function get(url:string,token?:string){
  return res.json();
 }
 const github='https://api.github.com',bb='https://api.bitbucket.org/2.0';
-const query=`query($login:String!,$from:DateTime!,$to:DateTime!){user(login:$login){login name avatarUrl contributionsCollection(from:$from,to:$to){totalCommitContributions totalIssueContributions totalPullRequestContributions totalPullRequestReviewContributions contributionCalendar{totalContributions weeks{contributionDays{date contributionCount}}} commitContributionsByRepository(maxRepositories:100){repository{nameWithOwner isPrivate primaryLanguage{name} stargazerCount} contributions{totalCount}}}}}`;
+const query=`query($login:String!,$from:DateTime!,$to:DateTime!){user(login:$login){login name avatarUrl contributionsCollection(from:$from,to:$to){restrictedContributionsCount totalCommitContributions totalIssueContributions totalPullRequestContributions totalPullRequestReviewContributions contributionCalendar{totalContributions weeks{contributionDays{date contributionCount}}} commitContributionsByRepository(maxRepositories:100){repository{nameWithOwner isPrivate primaryLanguage{name} stargazerCount} contributions{totalCount}}}}}`;
 function aggregate(year:number,entries:Entry[]){
  const counts=new Map<string,number>(),repositories=new Map<string,Repo>();
  for(const e of entries){const day=e.date.slice(0,10);if(!day.startsWith(String(year)))continue;counts.set(day,(counts.get(day)||0)+1);const r=repositories.get(e.repo)||{name:e.repo,language:e.language,commits:0,stars:0,url:e.url};r.commits++;repositories.set(e.repo,r)}
@@ -33,14 +33,15 @@ export async function GET(req:NextRequest){
  if(provider==='github'){
  const u=await get(github+(auth?'/user':'/users/'+encodeURIComponent(login)),token);
  if(auth&&u.login.toLowerCase()!==login.toLowerCase())throw new ApiError(403,'Authenticated reports must use your own GitHub username.');
- if(auth){
- const res=await fetch(github+'/graphql',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({query,variables:{login:u.login,from:year+'-01-01T00:00:00Z',to:year===current?new Date().toISOString():year+'-12-31T23:59:59Z'}}),cache:'no-store',signal:AbortSignal.timeout(15000)});
+ if(auth||process.env.GITHUB_TOKEN){
+ const graphToken=auth?token:process.env.GITHUB_TOKEN;
+ const res=await fetch(github+'/graphql',{method:'POST',headers:{Authorization:'Bearer '+graphToken,'Content-Type':'application/json'},body:JSON.stringify({query,variables:{login:u.login,from:year+'-01-01T00:00:00Z',to:year===current?new Date().toISOString():year+'-12-31T23:59:59Z'}}),cache:'no-store',signal:AbortSignal.timeout(15000)});
  const result=await res.json(),c=result.data?.user?.contributionsCollection;
- if(!res.ok||!c||result.errors?.length)throw new ApiError(502,'Authorized contribution data unavailable.');
+ if(!res.ok||!c||result.errors?.length){if(auth)throw new ApiError(502,'Authorized contribution data unavailable.');}else{
  const days=c.contributionCalendar.weeks.flatMap((w:{contributionDays:{date:string;contributionCount:number}[]})=>w.contributionDays).filter((d:{date:string})=>d.date.startsWith(String(year))).sort((a:{date:string},b:{date:string})=>a.date.localeCompare(b.date));
- const repos:Repo[]=c.commitContributionsByRepository.map((r:{repository:{nameWithOwner:string;isPrivate:boolean;primaryLanguage:{name:string}|null;stargazerCount:number};contributions:{totalCount:number}})=>({name:r.repository.nameWithOwner,language:r.repository.primaryLanguage?.name||'Unknown',commits:r.contributions.totalCount,stars:r.repository.stargazerCount,url:'https://github.com/'+r.repository.nameWithOwner})).sort((a:Repo,b:Repo)=>b.commits-a.commits);
- return NextResponse.json({provider,mode:'authenticated',login:u.login,name:u.name,avatar:u.avatar_url,year,total:c.contributionCalendar.totalContributions,commits:c.totalCommitContributions,issues:c.totalIssueContributions,prs:c.totalPullRequestContributions,reviews:c.totalPullRequestReviewContributions,...finish(days,repos),coverage:'Authorized GitHub contribution calendar; repository breakdown capped at 100. Private details remain in this session.'},{headers});
- }
+ const repos:Repo[]=c.commitContributionsByRepository.filter((r:{repository:{isPrivate:boolean}})=>auth||!r.repository.isPrivate).map((r:{repository:{nameWithOwner:string;isPrivate:boolean;primaryLanguage:{name:string}|null;stargazerCount:number};contributions:{totalCount:number}})=>({name:r.repository.nameWithOwner,language:r.repository.primaryLanguage?.name||'Unknown',commits:r.contributions.totalCount,stars:r.repository.stargazerCount,url:'https://github.com/'+r.repository.nameWithOwner})).sort((a:Repo,b:Repo)=>b.commits-a.commits);
+ return NextResponse.json({provider,mode:auth?'authenticated':'public',metric:'contributions',restricted:c.restrictedContributionsCount,login:u.login,name:u.name,avatar:u.avatar_url,year,total:c.contributionCalendar.totalContributions,commits:c.totalCommitContributions,issues:c.totalIssueContributions,prs:c.totalPullRequestContributions,reviews:c.totalPullRequestReviewContributions,...finish(days,repos),coverage:auth?'Authorized GitHub calendar; repository breakdown capped at 100.':'GitHub contribution calendar including visible anonymized restricted counts. Public repository breakdown only, capped at 100. Contributions are not all commits.'},{headers});
+ }}
  const range=year+'-01-01..'+year+'-12-31';
  const q=new URLSearchParams({q:'author:'+u.login+' author-date:'+range,per_page:'100',sort:'author-date',order:'desc'});
  const search=await get(github+'/search/commits?'+q);
@@ -54,7 +55,7 @@ export async function GET(req:NextRequest){
  const {days,repos}=aggregate(year,entries);
  // The search response does not reliably include repository language.
  await Promise.all(repos.slice(0,5).map(async r=>{try{const detail=await get(github+'/repos/'+r.name);r.language=detail.language||'Unknown'}catch{}}));
- return NextResponse.json({provider,mode:'public',login:u.login,name:u.name,avatar:u.avatar_url,year,total:entries.length,commits:entries.length,issues:null,prs:null,reviews:null,...finish(days,repos),coverage:'Public indexed commits only; up to 300 results. Not the full GitHub contribution calendar. Languages sampled from up to five repositories.'},{headers});
+ return NextResponse.json({provider,mode:'public',metric:'sampled commits',restricted:null,login:u.login,name:u.name,avatar:u.avatar_url,year,total:entries.length,commits:entries.length,issues:null,prs:null,reviews:null,...finish(days,repos),coverage:'Public indexed commits only; up to 300 results. Not the full GitHub contribution calendar. Languages sampled from up to five repositories.'},{headers});
  }
  const workspace=encodeURIComponent(login);
  const profile=await get(bb+'/workspaces/'+workspace,token);
@@ -68,6 +69,6 @@ export async function GET(req:NextRequest){
  }));
  if(failures&&entries.length===0)throw new ApiError(502,'Commit history unavailable for the sampled repositories.');
  const {days,repos}=aggregate(year,entries);
- return NextResponse.json({provider,mode:auth?'authenticated':'public',login:profile.slug||login,name:profile.name||login,avatar:profile.links?.avatar?.href||'',year,total:entries.length,commits:entries.length,issues:null,prs:null,reviews:null,...finish(days,repos),coverage:'Workspace activity, not individual author activity. Sample of up to 10 recently updated repositories and 100 default-branch commits each. '+(failures?failures+' repositories unavailable. ':'')+'Older or inaccessible activity is excluded.'},{headers});
+ return NextResponse.json({provider,mode:auth?'authenticated':'public',metric:'sampled commits',restricted:null,login:profile.slug||login,name:profile.name||login,avatar:profile.links?.avatar?.href||'',year,total:entries.length,commits:entries.length,issues:null,prs:null,reviews:null,...finish(days,repos),coverage:'Workspace activity, not individual author activity. Sample of up to 10 recently updated repositories and 100 default-branch commits each. '+(failures?failures+' repositories unavailable. ':'')+'Older or inaccessible activity is excluded.'},{headers});
  }catch(e){return NextResponse.json({error:e instanceof ApiError?e.message:'Unable to retrieve provider data. Try again later.'},{status:e instanceof ApiError?e.status:502,headers})}
 }
